@@ -415,6 +415,8 @@ export function buildChart(tja, opts = {}) {
   const last = measures[measures.length - 1];
   if (open) close({ mi: last.index, pos: 1, time: last.end });
 
+  const hits = buildHits(measures, objects, opts);
+
   return {
     title: H.TITLE ?? '',
     subtitle: (H.SUBTITLE ?? '').replace(/^(--|\+\+)/, ''),
@@ -428,7 +430,61 @@ export function buildChart(tja, opts = {}) {
     end: last.end,
     measures,
     objects,
+    hits,
   };
+}
+
+/**
+ * Sound events for auto-play hit sounds: [time, kind] sorted by time, kind 1 = don, 2 = ka.
+ * Rolls, big rolls and balloons are drummed as dons every 1/rollDivision of a quarter note
+ * (default 4: sixteenth notes) at the BPM in force, following BPM changes and #DELAY inside the roll.
+ * A balloon stops once its BALLOON count is reached. Ticks closer than 1/30 s are thinned out.
+ */
+function buildHits(measures, objects, opts = {}) {
+  const div = opts.rollDivision > 0 ? opts.rollDivision : 4;
+  const minGap = 1 / 30;
+  let beat = 0;
+  for (const m of measures) { m.beat0 = beat; beat += m.beats; }
+  const total = beat;
+  const beatOf = (mi, pos) => measures[mi].beat0 + pos * measures[mi].beats;
+  const timeAtBeat = (b) => {
+    if (b >= total) return measures[measures.length - 1].end;
+    let lo = 0, hi = measures.length - 1;
+    while (lo < hi) { // last measure with beat0 <= b
+      const mid = (lo + hi + 1) >> 1;
+      if (measures[mid].beat0 <= b) lo = mid; else hi = mid - 1;
+    }
+    const m = measures[lo];
+    const pos = m.beats ? (b - m.beat0) / m.beats : 0;
+    const pts = m.points;
+    let i = 0;
+    while (i + 1 < pts.length && pts[i + 1].pos <= pos) i++; // last point at or before pos (after a delay)
+    const a = pts[i], c = pts[i + 1];
+    if (!c || c.pos <= a.pos) return a.time;
+    return a.time + (c.time - a.time) * ((pos - a.pos) / (c.pos - a.pos));
+  };
+
+  const hits = [];
+  for (const o of objects) {
+    if (o.type === 'don' || o.type === 'purple') hits.push([o.time, 1]);
+    else if (o.type === 'ka') hits.push([o.time, 2]);
+    else if (o.end) {
+      const b0 = beatOf(o.mi, o.pos);
+      const b1 = beatOf(o.end.mi, o.end.pos);
+      const limit = o.type === 'balloon' && o.count > 0 ? o.count : Infinity;
+      let n = 0, lastT = -Infinity;
+      for (let k = 0; n < limit; k++) {
+        const b = b0 + k / div;
+        if (b >= b1 - 1e-9) break;
+        const t = timeAtBeat(b);
+        if (t - lastT < minGap) continue;
+        hits.push([t, 1]);
+        lastT = t; n++;
+      }
+    }
+  }
+  hits.sort((p, q) => p[0] - q[0]);
+  return hits;
 }
 
 // -------------------------------------------------------------------- layout
@@ -790,6 +846,8 @@ export function renderSVG(input, opts = {}) {
     rows: rows.map((r) => [r.y, r.laneEnd]),
     measures: chart.measures.map((m) => [m.start, m.end, m.row, m.x, m.w]),
     notes: o.embedNotes === false ? [] : chart.objects.map((n) => (n.end ? [n.time, n.code, n.end.time] : [n.time, n.code])),
+    // sound events for hit sounds: [time, 1 = don | 2 = ka]; rolls already expanded
+    hits: o.embedNotes === false ? [] : (chart.hits ?? buildHits(chart.measures, chart.objects, o)),
   };
   push(`<metadata class="tja-data">${esc(JSON.stringify(data))}</metadata>`);
   push('</svg>');
@@ -840,7 +898,7 @@ export function timeline(data) {
     if (lastSeg && x > lastSeg[1]) return lastSeg[0];
     return null;
   };
-  return { posAt, timeAtPoint, start: data.start, end: data.end, t0: data.t0, notes: data.notes, rows };
+  return { posAt, timeAtPoint, start: data.start, end: data.end, t0: data.t0, notes: data.notes, hits: data.hits ?? [], rows };
 }
 
 /**
@@ -888,43 +946,58 @@ export function attach(svg, opts = {}) {
   };
 
   /**
-   * Drive the cursor from any clock: fn() must return the current audio time in seconds.
-   * Returns a stop() function.
+   * Drive the cursor from any clock: fn(now) must return the current audio time in seconds
+   * (now = performance.now() of this frame). Returns a stop() function.
+   * @param {Function} fn
+   * @param {{onFrame?:Function, hitSounds?:object, isPlaying?:()=>boolean, rate?:()=>number}} [o]
+   *        hitSounds: an engine from createHitSounds(), fed the same time as the cursor.
    */
-  const syncToClock = (fn, { onFrame } = {}) => {
+  const syncToClock = (fn, { onFrame, hitSounds, isPlaying, rate } = {}) => {
     let raf = 0;
     const loop = () => {
-      const t = fn();
+      const wall = performance.now();
+      const t = fn(wall);
       const pos = setTime(t);
+      if (hitSounds) {
+        hitSounds.update(tl.hits, t, { playing: isPlaying ? isPlaying() : true, rate: rate ? rate() : 1, wall });
+      }
       if (onFrame) onFrame(t, pos);
       raf = requestAnimationFrame(loop);
     };
     raf = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(raf);
+    return () => { cancelAnimationFrame(raf); if (hitSounds) hitSounds.stop(); };
   };
 
   /**
    * Follow an HTMLMediaElement. audio.currentTime is updated coarsely by some browsers,
    * so between updates the time is extrapolated with performance.now().
    * @param {HTMLMediaElement} media
-   * @param {{offset?:number, onFrame?:Function}} [o] offset: seconds added to the media time
-   *        (positive = cursor ahead), to compensate output latency.
+   * @param {{offset?:number, onFrame?:Function, hitSounds?:object}} [o] offset: seconds added to the
+   *        media time (positive = cursor and hit sounds earlier), to compensate output latency.
    */
-  const syncToAudio = (media, { offset = 0, onFrame } = {}) => {
+  const syncToAudio = (media, { offset = 0, onFrame, hitSounds } = {}) => {
     let anchorMedia = media.currentTime;
     let anchorWall = performance.now();
     let lastSeen = anchorMedia;
-    const clock = () => {
-      const now = performance.now();
+    let moves = 0; // how often currentTime has advanced since the last play / seek
+    const clock = (now) => {
       const ct = media.currentTime;
       if (media.paused || media.seeking || ct !== lastSeen) {
+        moves = media.paused || media.seeking ? 0 : moves + 1;
         anchorMedia = ct; anchorWall = now; lastSeen = ct;
         return ct + offset;
       }
+      // right after play() the media clock stands still until output starts: do not run ahead of it
+      if (moves < 2) return ct + offset;
       const predicted = anchorMedia + ((now - anchorWall) / 1000) * media.playbackRate;
       return Math.min(predicted, ct + 0.25) + offset; // never drift far if the media stalls
     };
-    return syncToClock(clock, { onFrame });
+    return syncToClock(clock, {
+      onFrame,
+      hitSounds,
+      isPlaying: () => !media.paused && !media.seeking && !media.ended && media.readyState >= 3,
+      rate: () => media.playbackRate,
+    });
   };
 
   return {
@@ -932,8 +1005,189 @@ export function attach(svg, opts = {}) {
     posAt: tl.posAt, timeAtPoint: tl.timeAtPoint,
     get time() { return current; },
     get position() { return lastPos; },
-    start: tl.start, end: tl.end, notes: tl.notes,
+    start: tl.start, end: tl.end, notes: tl.notes, hits: tl.hits,
   };
 }
 
-export default { decodeTJA, parseTJA, listCourses, buildChart, renderSVG, timeline, attach };
+// --------------------------------------------------------------- hit sounds
+
+function synthBuffer(ctx, seconds, fill) {
+  const sr = ctx.sampleRate;
+  const buf = ctx.createBuffer(1, Math.floor(sr * seconds), sr);
+  const d = buf.getChannelData(0);
+  let seed = 22222;
+  const rnd = () => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 2147483648 - 1; };
+  fill(d, sr, rnd);
+  let peak = 0;
+  for (let i = 0; i < d.length; i++) peak = Math.max(peak, Math.abs(d[i]));
+  if (peak) for (let i = 0; i < d.length; i++) d[i] *= 0.9 / peak;
+  return buf;
+}
+
+/** "Don": a low drum-head thump with a falling pitch. */
+function synthDon(ctx) {
+  return synthBuffer(ctx, 0.3, (d, sr, rnd) => {
+    let ph = 0, lp = 0;
+    for (let i = 0; i < d.length; i++) {
+      const t = i / sr;
+      ph += (2 * Math.PI * (62 + 118 * Math.exp(-t * 34))) / sr;
+      lp += (rnd() - lp) * 0.18;
+      const body = Math.sin(ph) * Math.exp(-t * 11) + 0.3 * Math.sin(2.31 * ph) * Math.exp(-t * 32);
+      d[i] = (body + lp * 0.9 * Math.exp(-t * 85)) * (1 - Math.exp(-t * 2500));
+    }
+  });
+}
+
+/** "Ka": a short, bright rim click. */
+function synthKa(ctx) {
+  return synthBuffer(ctx, 0.1, (d, sr, rnd) => {
+    let hp = 0, prev = 0;
+    for (let i = 0; i < d.length; i++) {
+      const t = i / sr;
+      const n = rnd();
+      hp = 0.72 * (hp + n - prev); prev = n;
+      const w = 2 * Math.PI * t;
+      const tone = (Math.sin(w * 1650) + 0.6 * Math.sin(w * 2650) + 0.3 * Math.sin(w * 4300)) * Math.exp(-t * 62);
+      d[i] = (0.8 * tone + 0.9 * hp * Math.exp(-t * 95)) * (1 - Math.exp(-t * 5000));
+    }
+  });
+}
+
+/**
+ * Auto-play hit sounds ("don" / "ka", rolls drummed as dons) scheduled with Web Audio so they land
+ * on the beat, not on the next animation frame. Feed it from syncToAudio / syncToClock:
+ *
+ *   const se = createHitSounds();
+ *   playButton.onclick = () => { se.unlock(); audio.play(); };   // unlock needs a user gesture
+ *   view.syncToAudio(audio, { hitSounds: se });
+ *   se.enabled = false;                                          // switch off at any time
+ *
+ * @param {{enabled?:boolean, volume?:number, context?:AudioContext, lookahead?:number,
+ *          onSchedule?:(e:{time:number, kind:number, when:number})=>void}} [opts]
+ *        onSchedule is called for every hit queued: chart time, kind (1 don / 2 ka), AudioContext time.
+ */
+export function createHitSounds(opts = {}) {
+  let ctx = opts.context ?? null;
+  let master = null;
+  let buffers = null;
+  let enabled = opts.enabled ?? true;
+  let volume = opts.volume ?? 0.8;
+  const lookahead = opts.lookahead ?? 0.12;
+  let voices = [];
+  let next = null;       // index of the next unscheduled hit, null = not scheduling
+  let lastHits = null;
+  let kRef = null;       // smoothed: context time = kRef + chartTime / rate
+  let kPrev = null;      // raw value of the previous frame
+  let steady = 0;        // consecutive frames with a steady clock mapping
+  let lastRate = 1;
+
+  const ensure = () => {
+    if (!ctx) {
+      const AC = globalThis.AudioContext || globalThis.webkitAudioContext;
+      if (!AC) return null;
+      ctx = new AC({ latencyHint: 'interactive' });
+    }
+    if (!buffers) {
+      buffers = { 1: synthDon(ctx), 2: synthKa(ctx) };
+      master = ctx.createGain();
+      master.gain.value = volume;
+      master.connect(ctx.destination);
+    }
+    return ctx;
+  };
+
+  // context time of the sample being heard at performance.now() == wall
+  const heardAt = (wall) => {
+    const ts = typeof ctx.getOutputTimestamp === 'function' ? ctx.getOutputTimestamp() : null;
+    if (ts && ts.contextTime > 0 && ts.performanceTime > 0) return ts.contextTime + (wall - ts.performanceTime) / 1000;
+    return ctx.currentTime - (ctx.outputLatency || 0) - (ctx.baseLatency || 0) + (wall - performance.now()) / 1000;
+  };
+
+  const play = (kind, when) => {
+    const src = ctx.createBufferSource();
+    src.buffer = buffers[kind === 2 ? 2 : 1];
+    src.connect(master);
+    src.start(Math.max(when, ctx.currentTime));
+    const v = { src, when };
+    voices.push(v);
+    src.onended = () => { voices = voices.filter((x) => x !== v); };
+  };
+
+  /** Cancel every sound that has not started yet. */
+  const stop = () => {
+    if (ctx) {
+      const now = ctx.currentTime;
+      for (const v of voices) if (v.when > now + 0.001) { try { v.src.stop(); } catch { /* already stopped */ } }
+      voices = voices.filter((v) => v.when <= now + 0.001);
+    }
+    next = null;
+    kRef = kPrev = null;
+    steady = 0;
+  };
+
+  /**
+   * Schedule the hits due soon. Call every frame with the same time the cursor shows.
+   * @param {Array} hits   [time, kind] sorted (view.hits)
+   * @param {number} t     current chart/audio time in seconds
+   * @param {{playing?:boolean, rate?:number, wall?:number}} [o]
+   */
+  const update = (hits, t, { playing = true, rate = 1, wall = performance.now() } = {}) => {
+    if (hits !== lastHits) { stop(); lastHits = hits; }
+    if (!enabled || !playing || !ctx || ctx.state !== 'running' || !buffers || !hits || !hits.length || !(rate > 0)) {
+      if (next !== null || kRef !== null) stop();
+      return;
+    }
+    const k = heardAt(wall) - t / rate;
+    // a seek, a stall, a rate change or a jump of the clock: drop what is queued and start again
+    if (kRef === null || Math.abs(k - kRef) > 0.025 || rate !== lastRate) stop();
+    lastRate = rate;
+    if (next === null) {
+      // wait until the mapping holds still for a few frames (a media element that has just been
+      // told to play, or a fresh AudioContext, reports a moving or stale clock at first)
+      steady = kPrev !== null && Math.abs(k - kPrev) < 0.004 ? steady + 1 : 0;
+      kPrev = k; kRef = k;
+      if (steady < 3) return;
+      let lo = 0, hi = hits.length;
+      while (lo < hi) { const mid = (lo + hi) >> 1; if (hits[mid][0] < t - 0.005) lo = mid + 1; else hi = mid; }
+      next = lo;
+    } else {
+      kPrev = k;
+      kRef += (k - kRef) * 0.1; // smooth out timestamp jitter, follow slow drift
+    }
+    const latency = Math.max(0, ctx.currentTime - heardAt(wall));
+    const horizon = t + (lookahead + latency) * rate;
+    while (next < hits.length && hits[next][0] < horizon) {
+      const [h, kind] = hits[next++];
+      const when = kRef + h / rate;
+      if (when < ctx.currentTime - 0.03) continue; // too late to be useful
+      play(kind, when);
+      if (api.onSchedule) api.onSchedule({ time: h, kind, when });
+    }
+  };
+
+  const api = {
+    /** Called for every hit queued: {time (chart s), kind (1 don, 2 ka), when (AudioContext s)}. */
+    onSchedule: opts.onSchedule ?? null,
+    /** Create / resume the AudioContext. Call it from a click or key handler once. */
+    async unlock() {
+      const c = ensure();
+      if (c && c.state !== 'running') { try { await c.resume(); } catch { /* blocked */ } }
+      return c;
+    },
+    update,
+    stop,
+    /** Play one sound now (kind 1 = don, 2 = ka). */
+    trigger(kind = 1) { if (ensure()) play(kind, ctx.currentTime); },
+    get context() { return ctx; },
+    get enabled() { return enabled; },
+    set enabled(v) { enabled = !!v; if (!enabled) stop(); },
+    get volume() { return volume; },
+    set volume(v) {
+      volume = Math.max(0, Math.min(1, Number(v) || 0));
+      if (master) master.gain.setTargetAtTime(volume, ctx.currentTime, 0.01);
+    },
+  };
+  return api;
+}
+
+export default { decodeTJA, parseTJA, listCourses, buildChart, renderSVG, timeline, attach, createHitSounds };

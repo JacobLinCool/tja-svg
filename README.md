@@ -8,6 +8,7 @@ Turn any TJA chart into an SVG drawn in the classic chart-image style (grey lane
 
 - One file, no dependencies: `tja-svg.js` (ES module, runs in Node and browsers).
 - Timing follows TJA rules: `OFFSET`, `BPM`, `#BPMCHANGE` (also mid-measure), `#MEASURE`, `#DELAY`. `#SCROLL` is drawn as an `HS` label and never changes time.
+- Optional **hit sounds**: a don / ka on every note, and rolls / balloons drummed as dons in 16th notes at the current BPM, scheduled with Web Audio so they land on the beat. Can be switched on and off while playing.
 - The cursor position is exact (checked against an independent implementation: < 1 ns on note times; cursor lands on every note within 0.006 px). Driving it from `<audio>` stays within ~1 ms of `currentTime`.
 
 ## Files
@@ -45,6 +46,24 @@ Turn any TJA chart into an SVG drawn in the classic chart-image style (grey lane
 
 The SVG must be inline in the page (not `<img src>`) to be controlled.
 
+### Hit sounds
+
+```js
+import { createHitSounds } from './tja-svg.js';
+
+const se = createHitSounds({ volume: 0.8 });
+playButton.onclick = () => { se.unlock(); audio.play(); };  // browsers only allow audio after a click or key press
+view.syncToAudio(audio, { hitSounds: se });                 // or view.syncToClock(clock, { hitSounds: se, isPlaying })
+
+se.enabled = false;   // switch off (pending sounds are cancelled); true to switch on again
+se.volume = 0.5;      // 0..1
+```
+
+- Every don, ka and purple note plays once (big and small notes use the same sound, bombs are silent).
+- Rolls, big rolls and balloons are drummed as dons every 16th note of the current BPM, so a `#BPMCHANGE` inside a roll changes its speed; a balloon stops after its `BALLOON` count, `#DELAY` pauses the drumming, and very fast rolls are thinned to at most 30 hits/s. `renderSVG(tja, { rollDivision: 8 })` drums 32nd notes instead.
+- The sounds are synthesized (no files to load) and queued ~0.1 s ahead on the AudioContext's own clock, mapped to the cursor's clock through `getOutputTimestamp()`, so they keep sub-millisecond spacing whatever the frame rate. Seeking, pausing and changing `playbackRate` are followed; the `offset` of `syncToAudio` applies to the sounds too.
+- The hit list is `view.hits` (`[time, kind]`, kind 1 = don, 2 = ka). `se.onSchedule = ({ time, kind, when }) => …` reports each sound as it is queued, `se.trigger(kind)` plays one now.
+
 ### Three ways to set the time
 
 1. **Runtime, following media**: `view.syncToAudio(audio, { offset })` — runs a `requestAnimationFrame` loop. Browsers update `currentTime` coarsely, so between updates the time is extrapolated with `performance.now()`. `offset` (seconds, default 0) shifts the cursor to compensate output latency. Returns `stop()`.
@@ -78,7 +97,8 @@ Override on the page:
 | `listCourses(tja)` | `[{ id, name, level, players }]` for a course picker |
 | `buildChart(tja, { course, branch, player })` | timed model: measures (start/end, notes, events) and objects (notes, rolls with `end`, balloons with `count`) |
 | `renderSVG(tja \| chart, options)` | SVG string |
-| `attach(svg, { mode })` | controller `{ setTime, syncToAudio, syncToClock, timeAtEvent, posAt, timeAtPoint, notes, start, end, time, position }` |
+| `attach(svg, { mode })` | controller `{ setTime, syncToAudio, syncToClock, timeAtEvent, posAt, timeAtPoint, notes, hits, start, end, time, position }` |
+| `createHitSounds({ enabled, volume, lookahead, context, onSchedule })` | hit-sound engine `{ unlock, update, stop, trigger, enabled, volume, context, onSchedule }` |
 | `timeline(data)` | pure `posAt` / `timeAtPoint` from the embedded JSON (for Node or workers) |
 
 `renderSVG` options:
@@ -95,6 +115,7 @@ Override on the page:
 | `time` | – | initial `--t` |
 | `id` | hash | id of the `<svg>` and prefix of internal ids (set it if you show the same chart twice) |
 | `embedNotes` | `true` | include note times in the metadata (`view.notes`: `[time, code, endTime?]`) |
+| `rollDivision` | `4` | roll / balloon hit sounds per quarter note (4 = 16th notes) |
 
 Note codes in `view.notes`: 1 don, 2 ka, 3 big don, 4 big ka, 5 purple, 6 roll, 7 big roll, 8 balloon, 0 bomb.
 

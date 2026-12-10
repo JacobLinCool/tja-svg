@@ -9,7 +9,7 @@ const root = join(here, '..');
 const lib = readFileSync(join(root, 'tja-svg.js'), 'utf8')
   .replace(/^export default .*$/m, '')
   .replace(/^export /gm, '');
-const api = 'const TJA = { decodeTJA, parseTJA, listCourses, buildChart, renderSVG, timeline, attach };';
+const api = 'const TJA = { decodeTJA, parseTJA, listCourses, buildChart, renderSVG, timeline, attach, createHitSounds };';
 
 const samples = {};
 if (!process.argv.includes('--no-samples')) {

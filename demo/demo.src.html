@@ -32,6 +32,7 @@ button:hover,.file:hover{border-color:var(--mut)}
 label.chk{display:inline-flex;align-items:center;gap:6px;white-space:nowrap;color:var(--mut)}
 label.chk input{width:18px;height:18px;accent-color:var(--acc)}
 #offset{width:84px;flex:none;padding:0 8px}
+#vol{width:90px;flex:none;accent-color:var(--acc)}
 .mut{color:var(--mut);font-size:14px}
 #name{font-weight:600}
 main{padding:16px max(3vw,12px) 8px}
@@ -64,8 +65,9 @@ pre{overflow-x:auto;background:var(--field);border:1px solid var(--line);border-
     <span id="time">00:00.000 <small>/ 00:00.000</small></span>
     <input id="seek" type="range" min="0" max="1" step="0.001" value="0" aria-label="Seek">
     <label class="chk"><input id="follow" type="checkbox" checked> Follow</label>
-    <label class="chk" title="Synthesised don/ka at every note when no audio is loaded"><input id="hits" type="checkbox" checked> Hit sounds</label>
-    <label class="chk" title="Shift the cursor relative to the audio, in milliseconds">Offset <input id="offset" type="number" step="5" value="0"> ms</label>
+    <label class="chk" title="Don / ka on every note; rolls and balloons are drummed in 16th notes at the current BPM (key H)"><input id="hits" type="checkbox" checked> Hit sounds</label>
+    <input id="vol" type="range" min="0" max="1" step="0.05" value="0.8" aria-label="Hit sound volume" title="Hit sound volume">
+    <label class="chk" title="Shift the cursor and hit sounds relative to the audio, in milliseconds (positive = earlier)">Offset <input id="offset" type="number" step="5" value="0"> ms</label>
   </div>
   <div class="row mut"><span id="name"></span><span id="status">Drop a .tja file and its audio anywhere on the page.</span><span id="err"></span></div>
 </header>
@@ -73,13 +75,16 @@ pre{overflow-x:auto;background:var(--field);border:1px solid var(--line);border-
 <section class="band">
   <h2>Use it on your site</h2>
   <p>The chart is one SVG string. Put it in the page, then either let the runtime follow an <code>&lt;audio&gt;</code> element, or set the CSS variable <code>--t</code> (seconds of audio time) yourself. <code>OFFSET</code>, <code>#BPMCHANGE</code>, <code>#MEASURE</code> and <code>#DELAY</code> drive the timeline; <code>#SCROLL</code> is only drawn as an HS label.</p>
-  <div class="code"><button type="button" data-copy="snip">Copy</button><pre id="snip">import { renderSVG, attach } from './tja-svg.js';
+  <div class="code"><button type="button" data-copy="snip">Copy</button><pre id="snip">import { renderSVG, attach, createHitSounds } from './tja-svg.js';
 
 host.innerHTML = renderSVG(tjaText, { course: 'oni' });   // any TJA text
 const svg  = host.querySelector('svg');
 const view = attach(svg);
 
-view.syncToAudio(audio);              // cursor follows &lt;audio&gt;, interpolated per frame
+const se = createHitSounds();         // optional don / ka hit sounds (Web Audio)
+play.onclick = () =&gt; { se.unlock(); audio.play(); };
+view.syncToAudio(audio, { hitSounds: se });   // cursor + sounds follow &lt;audio&gt;
+// se.enabled = false;  se.volume = 0.5;
 // or drive it yourself:  view.setTime(seconds)
 // or without the runtime: svg.style.setProperty('--t', audio.currentTime)
 
@@ -96,7 +101,9 @@ const SAMPLES = /*__SAMPLES__*/{};
 const $ = (s) => document.querySelector(s);
 const chartBox = $('#chart'), audio = $('#audio'), seekEl = $('#seek'), playBtn = $('#play');
 const S = { text: null, name: '', chart: null, view: null, svg: '', stop: null, playing: false,
-  ctx: null, anchorCtx: 0, anchorT: 0, hasAudio: false, lastRow: -1, nextNote: 0, voices: [], noise: null };
+  anchorWall: 0, anchorT: 0, hasAudio: false, lastRow: -1 };
+// don / ka hit sounds, scheduled on the same time as the cursor (with or without music)
+const se = TJA.createHitSounds({ enabled: $('#hits').checked, volume: Number($('#vol').value) });
 
 const fmt = (t) => {
   const s = Math.max(0, t), m = Math.floor(s / 60);
@@ -140,10 +147,10 @@ function render() {
 }
 
 // ---------- clocks
-function currentTime() {
+// with music: the <audio> element is the clock; without: performance.now()
+function currentTime(now = performance.now()) {
   if (S.hasAudio) return audio.currentTime;
-  if (S.playing && S.ctx) return S.anchorT + (S.ctx.currentTime - S.anchorCtx);
-  return S.anchorT;
+  return S.playing ? S.anchorT + (now - S.anchorWall) / 1000 : S.anchorT;
 }
 
 function startLoop() {
@@ -151,8 +158,8 @@ function startLoop() {
   if (!S.view) return;
   const onFrame = (t, pos) => frame(t, pos);
   S.stop = S.hasAudio
-    ? S.view.syncToAudio(audio, { offset: Number($('#offset').value || 0) / 1000, onFrame })
-    : S.view.syncToClock(currentTime, { onFrame });
+    ? S.view.syncToAudio(audio, { offset: Number($('#offset').value || 0) / 1000, onFrame, hitSounds: se })
+    : S.view.syncToClock(currentTime, { onFrame, hitSounds: se, isPlaying: () => S.playing });
 }
 
 function frame(t, pos) {
@@ -166,69 +173,25 @@ function frame(t, pos) {
     window.scrollTo({ top: Math.max(0, y), behavior: 'smooth' });
   }
   S.lastRow = pos.row;
-  if (!S.hasAudio && S.playing) {
-    scheduleHits(t);
-    if (t > S.chart.end + 1.5) pause();
-  }
-}
-
-// ---------- synthesised hit sounds (internal clock only: same clock as the cursor)
-function hit(when, code) {
-  const ctx = S.ctx, out = ctx.createGain();
-  out.connect(ctx.destination);
-  const big = code === 3 || code === 4;
-  if (code === 1 || code === 3 || code === 5) {
-    const o = ctx.createOscillator();
-    o.frequency.setValueAtTime(150, when); o.frequency.exponentialRampToValueAtTime(60, when + 0.12);
-    out.gain.setValueAtTime(big ? 0.9 : 0.6, when); out.gain.exponentialRampToValueAtTime(0.001, when + 0.16);
-    o.connect(out); o.start(when); o.stop(when + 0.18); S.voices.push(o);
-  } else {
-    const n = ctx.createBufferSource(); n.buffer = S.noise;
-    const f = ctx.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = 2600; f.Q.value = 1.4;
-    out.gain.setValueAtTime(big ? 1 : 0.7, when); out.gain.exponentialRampToValueAtTime(0.001, when + 0.07);
-    n.connect(f); f.connect(out); n.start(when); n.stop(when + 0.08); S.voices.push(n);
-  }
-}
-function scheduleHits(t) {
-  if (!$('#hits').checked || !S.ctx) return;
-  const notes = S.view.notes;
-  while (S.nextNote < notes.length && notes[S.nextNote][0] < t + 0.15) {
-    const [nt, code] = notes[S.nextNote++];
-    if (nt >= t - 0.01 && code >= 1 && code <= 5) hit(S.anchorCtx + (nt - S.anchorT), code);
-  }
-  if (S.voices.length > 64) S.voices = S.voices.slice(-32);
-}
-function silence() { for (const v of S.voices) { try { v.stop(); } catch {} } S.voices = []; }
-function resetNotePointer(t) {
-  const notes = S.view?.notes ?? [];
-  let i = 0; while (i < notes.length && notes[i][0] < t) i++;
-  S.nextNote = i;
+  if (!S.hasAudio && S.playing && t > S.chart.end + 1.5) pause();
 }
 
 // ---------- transport
 async function play() {
   if (!S.view) return;
+  se.unlock(); // inside the click handler, so the browser lets Web Audio start
   if (S.hasAudio) { try { await audio.play(); } catch (e) { setErr(`Audio blocked: ${e.message}`); } return; }
-  if (!S.ctx) {
-    S.ctx = new AudioContext();
-    const b = S.ctx.createBuffer(1, S.ctx.sampleRate * 0.1, S.ctx.sampleRate), d = b.getChannelData(0);
-    for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
-    S.noise = b;
-  }
-  await S.ctx.resume();
   if (S.anchorT >= S.chart.end + 1) S.anchorT = S.chart.start - 1;
-  S.anchorCtx = S.ctx.currentTime + 0.05;
-  resetNotePointer(S.anchorT);
+  S.anchorWall = performance.now();
   S.playing = true; ui();
 }
 function pause() {
   if (S.hasAudio) { audio.pause(); return; }
-  S.anchorT = currentTime(); S.playing = false; silence(); ui();
+  S.anchorT = currentTime(); S.playing = false; ui();
 }
 function seek(t) {
   if (S.hasAudio) { audio.currentTime = Math.max(0, t); return; }
-  S.anchorT = t; if (S.ctx) S.anchorCtx = S.ctx.currentTime + (S.playing ? 0.02 : 0);
-  silence(); resetNotePointer(t);
+  S.anchorT = t; S.anchorWall = performance.now();
   if (!S.playing && S.view) frame(t, S.view.setTime(t));
 }
 function ui() {
@@ -245,12 +208,16 @@ seekEl.addEventListener('input', () => seek(Number(seekEl.value)));
 $('#course').addEventListener('change', render);
 $('#branch').addEventListener('change', render);
 $('#offset').addEventListener('change', startLoop);
+const setHits = (on) => { $('#hits').checked = on; se.enabled = on; if (on) se.unlock(); };
+$('#hits').addEventListener('change', (e) => setHits(e.target.checked));
+$('#vol').addEventListener('input', (e) => { se.volume = Number(e.target.value); });
 for (const ev of ['play', 'pause', 'ended']) audio.addEventListener(ev, ui);
 document.addEventListener('keydown', (e) => {
   if (e.target.closest('input,select,textarea')) return;
   if (e.code === 'Space') { e.preventDefault(); toggle(); }
   if (e.code === 'ArrowLeft') seek(currentTime() - 2);
   if (e.code === 'ArrowRight') seek(currentTime() + 2);
+  if (e.code === 'KeyH') setHits(!$('#hits').checked);
 });
 
 async function openFile(file) {
@@ -262,7 +229,6 @@ async function openFile(file) {
     if (S.playing) pause();
     audio.src = URL.createObjectURL(file);
     S.hasAudio = true;
-    $('#hits').disabled = true;
     $('#status').textContent = `Audio: ${file.name}`;
     startLoop(); ui();
   }
@@ -294,7 +260,7 @@ $('#sample').innerHTML = '<option value="">Sample charts…</option>' + names.ma
 $('#sample').hidden = !names.length;
 $('#sample').addEventListener('change', (e) => { const n = names[e.target.value]; if (n) loadText(SAMPLES[n], n); });
 if (names.length) { $('#sample').value = '0'; loadText(SAMPLES[names[0]], names[0]); }
-window.__demo = { S, seek, play, pause };
+window.__demo = { S, se, seek, play, pause };
 }
 </script>
 </body>

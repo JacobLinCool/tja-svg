@@ -122,4 +122,37 @@ test('a measure wider than a row gets its own wider row', () => {
   assert.match(svg, /width="1008"/);    // 24 + 20*48 + 24
 });
 
+test('hit sounds: one per note, don for don/purple, ka for ka, none for bombs', () => {
+  const c = buildChart('BPM:120\nOFFSET:0\n#START\n1234,\nGC00,\n#END');
+  assert.deepEqual(c.hits, [[0, 1], [0.5, 2], [1, 1], [1.5, 2], [2, 1]]);
+});
+
+test('hit sounds: rolls drum 16th notes at the current BPM, following a BPM change', () => {
+  const c = buildChart('BPM:120\nOFFSET:0\n#START\n50000000\n#BPMCHANGE 240\n00000008,\n#END');
+  const want = [];
+  for (let k = 0; k < 15; k++) { const b = k / 4; want.push(b < 2 ? b * 0.5 : 1 + (b - 2) * 0.25); }
+  assert.equal(c.hits.length, 15);
+  c.hits.forEach(([t, kind], i) => { near(t, want[i], 1e-9, `tick ${i}`); assert.equal(kind, 1); });
+});
+
+test('hit sounds: balloon stops at its count, big roll drums too, #DELAY pauses the roll', () => {
+  const b = buildChart('BPM:120\nOFFSET:0\nBALLOON:5\n#START\n7000000000000008,\n#END');
+  assert.equal(b.hits.length, 5);
+  const r = buildChart('BPM:120\nOFFSET:0\n#START\n6000\n#DELAY 1\n0008,\n#END');
+  // one 8-slot measure: roll from beat 0 to beat 3.5, 1 s delay at beat 2 (16ths = 0.125 s)
+  assert.deepEqual(r.hits.map((h) => h[0]), [0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 2, 2.125, 2.25, 2.375, 2.5, 2.625]);
+});
+
+test('hit sounds: very fast rolls are thinned to at most ~30 hits/s', () => {
+  const c = buildChart('BPM:600\nOFFSET:0\n#START\n5000000000000008,\n#END');
+  const gaps = c.hits.slice(1).map((h, i) => h[0] - c.hits[i][0]);
+  assert.ok(Math.min(...gaps) >= 1 / 30 - 1e-9, `min gap ${Math.min(...gaps)}`);
+  near(gaps[0], 0.05, 1e-9);
+});
+
+test('hits are embedded in the SVG and match the chart', () => {
+  const chart = buildChart(readSample(SAMPLES[0]));
+  assert.deepEqual(timeline(dataOf(renderSVG(chart))).hits, chart.hits);
+});
+
 console.log(`\n${passed} tests passed`);
