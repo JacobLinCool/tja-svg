@@ -1075,24 +1075,28 @@ function attach(svg, opts = {}) {
   const syncToAudio = (media, { offset = 0, onFrame, hitSounds } = {}) => {
     let anchorMedia = media.currentTime;
     let anchorWall = performance.now();
-    let lastSeen = anchorMedia;
-    let moves = 0; // how often currentTime has advanced since the last play / seek
+    let running = 0; // currentTime updates in a row that advanced at the playback rate (2 = running)
     const clock = (now) => {
       const ct = media.currentTime;
-      if (media.paused || media.seeking || ct !== lastSeen) {
-        moves = media.paused || media.seeking ? 0 : moves + 1;
-        anchorMedia = ct; anchorWall = now; lastSeen = ct;
+      if (media.paused || media.seeking) {
+        running = 0; anchorMedia = ct; anchorWall = now;
         return ct + offset;
       }
-      // right after play() the media clock stands still until output starts: do not run ahead of it
-      if (moves < 2) return ct + offset;
+      if (ct !== anchorMedia) {
+        // right after play() the media clock stands still, then creeps, until output has started
+        const speed = (ct - anchorMedia) / ((now - anchorWall) / 1000) / (media.playbackRate || 1);
+        if (running < 2) running = speed > 0.6 && speed < 1.6 ? running + 1 : 0;
+        anchorMedia = ct; anchorWall = now;
+        return ct + offset;
+      }
+      if (running < 2) return ct + offset; // do not run ahead of a clock that is not running yet
       const predicted = anchorMedia + ((now - anchorWall) / 1000) * media.playbackRate;
       return Math.min(predicted, ct + 0.25) + offset; // never drift far if the media stalls
     };
     return syncToClock(clock, {
       onFrame,
       hitSounds,
-      isPlaying: () => !media.paused && !media.seeking && !media.ended && media.readyState >= 3,
+      isPlaying: () => running >= 2 && !media.paused && !media.seeking && !media.ended && media.readyState >= 3,
       rate: () => media.playbackRate,
     });
   };
