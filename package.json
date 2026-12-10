@@ -1,0 +1,13 @@
+{
+  "name": "tja-svg",
+  "version": "0.1.0",
+  "description": "Render TJA charts as time-controllable SVG",
+  "type": "module",
+  "main": "tja-svg.js",
+  "exports": "./tja-svg.js",
+  "bin": { "tja2svg": "tja2svg.mjs" },
+  "scripts": {
+    "test": "node test/run.mjs",
+    "build:demo": "node demo/build.mjs"
+  }
+}

@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TJA chart player</title>
+<meta name="claude:search" content="A drum chart player for TJA rhythm-game charts. Load a .tja chart and its song audio and a scrolling-score style chart image is drawn as SVG with a time cursor that follows the music; click anywhere on the chart to seek. Grey lanes with red and blue note circles, like a taiko drum score.">
+<style>
+/* VOICE: a quiet practice tool, precise and out of the way
+   IDEA: a drum score on a music stand, with a playhead running across the staves
+   PICTURE: the rendered chart itself, large, with the green time cursor moving over it
+   COLOUR and TYPE: charcoal stand, the chart's own grey, don red / ka blue as the only accents; system UI type, tabular figures
+   LAYOUT: compact sticky transport bar, chart full width below, usage notes at the end */
+:root{color-scheme:light dark;--bg:light-dark(#e4e4e6,#18181a);--bar:light-dark(#fbfbfc,#262629);--ink:light-dark(#17171a,#ececef);--mut:light-dark(#5d5f66,#a3a5ad);--line:light-dark(#d0d0d5,#3b3b40);--don:#ff4242;--ka:#43c8ff;--acc:#00b853;--field:light-dark(#fff,#1d1d20)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,-apple-system,"Segoe UI","Hiragino Sans","Noto Sans JP",sans-serif;overflow-x:clip}
+.bar{position:sticky;top:0;z-index:5;background:var(--bar);border-bottom:1px solid var(--line);padding:10px max(3vw,12px);display:grid;gap:8px;box-shadow:0 2px 10px rgb(0 0 0/.08)}
+.row{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px}
+h1{font-size:17px;margin:0 8px 0 0;font-weight:650;letter-spacing:0}
+h1 b{color:var(--don)}h1 i{font-style:normal;color:var(--ka)}
+button,select,.file,input[type=number]{font:inherit;font-size:16px;color:var(--ink);background:var(--field);border:1px solid var(--line);border-radius:8px;min-height:40px;padding:0 12px}
+button,.file{cursor:pointer;display:inline-flex;align-items:center;gap:6px}
+button:hover,.file:hover{border-color:var(--mut)}
+:focus-visible{outline:2px solid var(--ka);outline-offset:2px}
+.file input{position:absolute;opacity:0;width:1px;height:1px}
+#play{width:48px;height:48px;border-radius:50%;padding:0;justify-content:center;background:var(--don);border:2px solid #2e2e2e;color:#fff;font-size:18px;box-shadow:inset 0 0 0 2px #fff6}
+#play.on{background:var(--ka)}
+#time{font-variant-numeric:tabular-nums;font-size:16px;white-space:nowrap}
+#time small{color:var(--mut);font-size:14px}
+#seek{flex:1 1 220px;accent-color:var(--acc);height:28px}
+label.chk{display:inline-flex;align-items:center;gap:6px;white-space:nowrap;color:var(--mut)}
+label.chk input{width:18px;height:18px;accent-color:var(--acc)}
+#offset{width:84px;flex:none;padding:0 8px}
+.mut{color:var(--mut);font-size:14px}
+#name{font-weight:600}
+main{padding:16px max(3vw,12px) 8px}
+#chart{margin:0 auto;border-radius:6px;overflow:hidden;box-shadow:0 1px 0 var(--line),0 8px 30px rgb(0 0 0/.18);background:#ccc;line-height:0}
+#chart svg{display:block;width:100%;height:auto;cursor:crosshair}
+#chart.empty{line-height:1.5;padding:72px 24px;text-align:center;color:#333;font-size:16px}
+.drop #chart{outline:3px dashed var(--acc);outline-offset:6px}
+#err{color:var(--don);font-weight:600}
+.band{padding:24px max(3vw,12px) 48px;max-width:980px;margin:0 auto}
+.band h2{font-size:18px;margin:0 0 6px}
+.band p{margin:6px 0 12px;max-width:70ch}
+pre{overflow-x:auto;background:var(--field);border:1px solid var(--line);border-radius:8px;padding:14px;font-size:13px;line-height:1.55;margin:0}
+.code{position:relative}.code button{position:absolute;top:8px;right:8px;min-height:32px;font-size:13px}
+@media(max-width:600px){.bar{position:static}h1{width:100%}#seek{flex-basis:100%;order:9}}
+</style>
+</head>
+<body>
+<header class="bar">
+  <div class="row">
+    <h1><b>TJA</b> → <i>SVG</i> player</h1>
+    <label class="file">Open .tja<input id="tjaFile" type="file" accept=".tja,.txt"></label>
+    <label class="file">Open audio<input id="audioFile" type="file" accept="audio/*,.ogg,.mp3,.wav,.m4a,.opus"></label>
+    <select id="sample" aria-label="Sample chart"></select>
+    <select id="course" aria-label="Course"></select>
+    <select id="branch" aria-label="Branch" hidden><option value="N">普通 Normal</option><option value="E">玄人 Expert</option><option value="M" selected>達人 Master</option></select>
+    <button id="copy" type="button" title="Copy the generated SVG markup">Copy SVG</button>
+  </div>
+  <div class="row">
+    <button id="play" type="button" aria-label="Play">▶</button>
+    <span id="time">00:00.000 <small>/ 00:00.000</small></span>
+    <input id="seek" type="range" min="0" max="1" step="0.001" value="0" aria-label="Seek">
+    <label class="chk"><input id="follow" type="checkbox" checked> Follow</label>
+    <label class="chk" title="Synthesised don/ka at every note when no audio is loaded"><input id="hits" type="checkbox" checked> Hit sounds</label>
+    <label class="chk" title="Shift the cursor relative to the audio, in milliseconds">Offset <input id="offset" type="number" step="5" value="0"> ms</label>
+  </div>
+  <div class="row mut"><span id="name"></span><span id="status">Drop a .tja file and its audio anywhere on the page.</span><span id="err"></span></div>
+</header>
+<main><div id="chart" class="empty">Open or drop a <b>.tja</b> chart to draw it.</div></main>
+<section class="band">
+  <h2>Use it on your site</h2>
+  <p>The chart is one SVG string. Put it in the page, then either let the runtime follow an <code>&lt;audio&gt;</code> element, or set the CSS variable <code>--t</code> (seconds of audio time) yourself. <code>OFFSET</code>, <code>#BPMCHANGE</code>, <code>#MEASURE</code> and <code>#DELAY</code> drive the timeline; <code>#SCROLL</code> is only drawn as an HS label.</p>
+  <div class="code"><button type="button" data-copy="snip">Copy</button><pre id="snip">import { renderSVG, attach } from './tja-svg.js';
+
+host.innerHTML = renderSVG(tjaText, { course: 'oni' });   // any TJA text
+const svg  = host.querySelector('svg');
+const view = attach(svg);
+
+view.syncToAudio(audio);              // cursor follows &lt;audio&gt;, interpolated per frame
+// or drive it yourself:  view.setTime(seconds)
+// or without the runtime: svg.style.setProperty('--t', audio.currentTime)
+
+svg.addEventListener('click', (e) =&gt; {  // click to seek
+  const t = view.timeAtEvent(e);
+  if (t != null) audio.currentTime = t;
+});</pre></div>
+</section>
+<audio id="audio" preload="auto"></audio>
+<script type="module">
+/*__LIB__*/
+{
+const SAMPLES = /*__SAMPLES__*/{};
+const $ = (s) => document.querySelector(s);
+const chartBox = $('#chart'), audio = $('#audio'), seekEl = $('#seek'), playBtn = $('#play');
+const S = { text: null, name: '', chart: null, view: null, svg: '', stop: null, playing: false,
+  ctx: null, anchorCtx: 0, anchorT: 0, hasAudio: false, lastRow: -1, nextNote: 0, voices: [], noise: null };
+
+const fmt = (t) => {
+  const s = Math.max(0, t), m = Math.floor(s / 60);
+  return `${String(m).padStart(2, '0')}:${(s - m * 60).toFixed(3).padStart(6, '0')}`;
+};
+const setErr = (msg) => { $('#err').textContent = msg || ''; };
+
+// ---------- loading
+function loadText(text, name) {
+  S.text = text; S.name = name;
+  let courses;
+  try { courses = TJA.listCourses(text); } catch (e) { setErr(e.message); return; }
+  const sel = $('#course');
+  const prev = sel.value;
+  sel.innerHTML = courses.map((c) => `<option value="${c.id}">${c.name} ★${c.level}</option>`).join('');
+  sel.value = courses.some((c) => String(c.id) === prev) ? prev : String((courses.find((c) => c.id === 3) ?? courses[courses.length - 1]).id);
+  render();
+}
+
+function render() {
+  if (!S.text) return;
+  setErr('');
+  const keep = currentTime();
+  try {
+    S.chart = TJA.buildChart(S.text, { course: $('#course').value, branch: $('#branch').value });
+    S.svg = TJA.renderSVG(S.chart, {});
+  } catch (e) { setErr(e.message); return; }
+  $('#branch').hidden = !S.chart.branch;
+  chartBox.classList.remove('empty');
+  chartBox.innerHTML = S.svg;
+  const svg = chartBox.querySelector('svg');
+  chartBox.style.maxWidth = `${svg.getAttribute('width') * 2}px`;
+  S.view = TJA.attach(svg);
+  svg.addEventListener('click', (e) => { const t = S.view.timeAtEvent(e); if (t != null) seek(t); });
+  $('#name').textContent = `${S.chart.title} · ${S.chart.course} ★${S.chart.level}`;
+  $('#status').textContent = S.hasAudio ? '' : 'No audio loaded: playing on an internal clock.';
+  seekEl.min = Math.min(0, S.chart.start); seekEl.max = S.chart.end + 1;
+  S.lastRow = -1;
+  if (!S.hasAudio) S.anchorT = Number.isFinite(keep) ? keep : S.chart.start - 1;
+  startLoop();
+}
+
+// ---------- clocks
+function currentTime() {
+  if (S.hasAudio) return audio.currentTime;
+  if (S.playing && S.ctx) return S.anchorT + (S.ctx.currentTime - S.anchorCtx);
+  return S.anchorT;
+}
+
+function startLoop() {
+  if (S.stop) S.stop();
+  if (!S.view) return;
+  const onFrame = (t, pos) => frame(t, pos);
+  S.stop = S.hasAudio
+    ? S.view.syncToAudio(audio, { offset: Number($('#offset').value || 0) / 1000, onFrame })
+    : S.view.syncToClock(currentTime, { onFrame });
+}
+
+function frame(t, pos) {
+  $('#time').innerHTML = `${fmt(t)} <small>/ ${fmt(S.chart.end)}</small>`;
+  if (document.activeElement !== seekEl) seekEl.value = t;
+  if ($('#follow').checked && pos.row !== S.lastRow && (S.playing || S.hasAudio && !audio.paused)) {
+    const svg = chartBox.querySelector('svg');
+    const r = svg.getBoundingClientRect();
+    const scale = r.width / svg.viewBox.baseVal.width;
+    const y = window.scrollY + r.top + pos.y * scale - window.innerHeight * 0.42;
+    window.scrollTo({ top: Math.max(0, y), behavior: 'smooth' });
+  }
+  S.lastRow = pos.row;
+  if (!S.hasAudio && S.playing) {
+    scheduleHits(t);
+    if (t > S.chart.end + 1.5) pause();
+  }
+}
+
+// ---------- synthesised hit sounds (internal clock only: same clock as the cursor)
+function hit(when, code) {
+  const ctx = S.ctx, out = ctx.createGain();
+  out.connect(ctx.destination);
+  const big = code === 3 || code === 4;
+  if (code === 1 || code === 3 || code === 5) {
+    const o = ctx.createOscillator();
+    o.frequency.setValueAtTime(150, when); o.frequency.exponentialRampToValueAtTime(60, when + 0.12);
+    out.gain.setValueAtTime(big ? 0.9 : 0.6, when); out.gain.exponentialRampToValueAtTime(0.001, when + 0.16);
+    o.connect(out); o.start(when); o.stop(when + 0.18); S.voices.push(o);
+  } else {
+    const n = ctx.createBufferSource(); n.buffer = S.noise;
+    const f = ctx.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = 2600; f.Q.value = 1.4;
+    out.gain.setValueAtTime(big ? 1 : 0.7, when); out.gain.exponentialRampToValueAtTime(0.001, when + 0.07);
+    n.connect(f); f.connect(out); n.start(when); n.stop(when + 0.08); S.voices.push(n);
+  }
+}
+function scheduleHits(t) {
+  if (!$('#hits').checked || !S.ctx) return;
+  const notes = S.view.notes;
+  while (S.nextNote < notes.length && notes[S.nextNote][0] < t + 0.15) {
+    const [nt, code] = notes[S.nextNote++];
+    if (nt >= t - 0.01 && code >= 1 && code <= 5) hit(S.anchorCtx + (nt - S.anchorT), code);
+  }
+  if (S.voices.length > 64) S.voices = S.voices.slice(-32);
+}
+function silence() { for (const v of S.voices) { try { v.stop(); } catch {} } S.voices = []; }
+function resetNotePointer(t) {
+  const notes = S.view?.notes ?? [];
+  let i = 0; while (i < notes.length && notes[i][0] < t) i++;
+  S.nextNote = i;
+}
+
+// ---------- transport
+async function play() {
+  if (!S.view) return;
+  if (S.hasAudio) { try { await audio.play(); } catch (e) { setErr(`Audio blocked: ${e.message}`); } return; }
+  if (!S.ctx) {
+    S.ctx = new AudioContext();
+    const b = S.ctx.createBuffer(1, S.ctx.sampleRate * 0.1, S.ctx.sampleRate), d = b.getChannelData(0);
+    for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    S.noise = b;
+  }
+  await S.ctx.resume();
+  if (S.anchorT >= S.chart.end + 1) S.anchorT = S.chart.start - 1;
+  S.anchorCtx = S.ctx.currentTime + 0.05;
+  resetNotePointer(S.anchorT);
+  S.playing = true; ui();
+}
+function pause() {
+  if (S.hasAudio) { audio.pause(); return; }
+  S.anchorT = currentTime(); S.playing = false; silence(); ui();
+}
+function seek(t) {
+  if (S.hasAudio) { audio.currentTime = Math.max(0, t); return; }
+  S.anchorT = t; if (S.ctx) S.anchorCtx = S.ctx.currentTime + (S.playing ? 0.02 : 0);
+  silence(); resetNotePointer(t);
+  if (!S.playing && S.view) frame(t, S.view.setTime(t));
+}
+function ui() {
+  const on = S.hasAudio ? !audio.paused : S.playing;
+  playBtn.textContent = on ? '❚❚' : '▶';
+  playBtn.classList.toggle('on', on);
+  playBtn.setAttribute('aria-label', on ? 'Pause' : 'Play');
+}
+const toggle = () => ((S.hasAudio ? !audio.paused : S.playing) ? pause() : play());
+
+// ---------- events
+playBtn.addEventListener('click', toggle);
+seekEl.addEventListener('input', () => seek(Number(seekEl.value)));
+$('#course').addEventListener('change', render);
+$('#branch').addEventListener('change', render);
+$('#offset').addEventListener('change', startLoop);
+for (const ev of ['play', 'pause', 'ended']) audio.addEventListener(ev, ui);
+document.addEventListener('keydown', (e) => {
+  if (e.target.closest('input,select,textarea')) return;
+  if (e.code === 'Space') { e.preventDefault(); toggle(); }
+  if (e.code === 'ArrowLeft') seek(currentTime() - 2);
+  if (e.code === 'ArrowRight') seek(currentTime() + 2);
+});
+
+async function openFile(file) {
+  if (!file) return;
+  if (/\.(tja|txt)$/i.test(file.name)) {
+    loadText(TJA.decodeTJA(await file.arrayBuffer()), file.name);
+    $('#sample').value = '';
+  } else {
+    if (S.playing) pause();
+    audio.src = URL.createObjectURL(file);
+    S.hasAudio = true;
+    $('#hits').disabled = true;
+    $('#status').textContent = `Audio: ${file.name}`;
+    startLoop(); ui();
+  }
+}
+$('#tjaFile').addEventListener('change', (e) => openFile(e.target.files[0]));
+$('#audioFile').addEventListener('change', (e) => openFile(e.target.files[0]));
+addEventListener('dragover', (e) => { e.preventDefault(); document.body.classList.add('drop'); });
+addEventListener('dragleave', (e) => { if (!e.relatedTarget) document.body.classList.remove('drop'); });
+addEventListener('drop', async (e) => {
+  e.preventDefault(); document.body.classList.remove('drop');
+  const isTja = (f) => (/\.(tja|txt)$/i.test(f.name) ? 1 : 0);
+  const files = [...e.dataTransfer.files].sort((a, b) => isTja(b) - isTja(a));
+  for (const f of files) await openFile(f);
+});
+
+$('#copy').addEventListener('click', async () => {
+  try { await navigator.clipboard.writeText(S.svg); $('#copy').textContent = 'Copied'; }
+  catch { $('#copy').textContent = 'Copy blocked'; }
+  setTimeout(() => { $('#copy').textContent = 'Copy SVG'; }, 1500);
+});
+document.querySelector('[data-copy]').addEventListener('click', async (e) => {
+  try { await navigator.clipboard.writeText($('#snip').textContent); e.target.textContent = 'Copied'; }
+  catch { e.target.textContent = 'Blocked'; }
+  setTimeout(() => { e.target.textContent = 'Copy'; }, 1500);
+});
+
+const names = Object.keys(SAMPLES);
+$('#sample').innerHTML = '<option value="">Sample charts…</option>' + names.map((n, i) => `<option value="${i}">${n.replace(/[<&]/g, '')}</option>`).join('');
+$('#sample').hidden = !names.length;
+$('#sample').addEventListener('change', (e) => { const n = names[e.target.value]; if (n) loadText(SAMPLES[n], n); });
+if (names.length) { $('#sample').value = '0'; loadText(SAMPLES[names[0]], names[0]); }
+window.__demo = { S, seek, play, pause };
+}
+</script>
+</body>
+</html>
