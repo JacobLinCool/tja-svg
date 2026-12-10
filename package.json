@@ -2,10 +2,15 @@
   "name": "tja-svg",
   "version": "0.1.0",
   "description": "Render TJA charts as time-controllable SVG",
+  "license": "MIT",
+  "repository": "github:JacobLinCool/tja-svg",
+  "homepage": "https://jacoblincool.github.io/tja-svg/",
   "type": "module",
   "main": "tja-svg.js",
   "exports": "./tja-svg.js",
-  "bin": { "tja2svg": "tja2svg.mjs" },
+  "bin": {
+    "tja2svg": "tja2svg.mjs"
+  },
   "scripts": {
     "test": "node test/run.mjs",
     "build:demo": "node demo/build.mjs"

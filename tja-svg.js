@@ -1,5 +1,6 @@
 /*!
  * tja-svg — render a TJA chart as a time-controllable SVG.
+ * https://github.com/JacobLinCool/tja-svg · MIT License
  *
  * No dependencies. Works in Node (string output) and in browsers.
  *

@@ -120,3 +120,7 @@ node tja2svg.mjs song.tja -c hard -b M --beats 16 --breaks 9,26 -o out.svg
 - Commands: `#BPMCHANGE`, `#MEASURE`, `#DELAY`, `#SCROLL` (label only), `#GOGOSTART/END`, `#BARLINEOFF/ON`, `#BRANCHSTART/#N/#E/#M/#BRANCHEND`. Ignored: `#SECTION`, `#LEVELHOLD`, `#LYRIC`, `#BMSCROLL`, `#HBSCROLL`, `#NEXTSONG`.
 - Notes: `1`–`9`, `A`/`B` (big hand notes, drawn as big don/ka), `C` bomb, `F` ADLib (hidden), `G` purple, `D`/`H`/`I` drawn as balloon / big roll / roll.
 - Measures that span several lines, commands in the middle of a measure, empty measures, measures wider than a row (they get a row of their own), rolls that cross rows.
+
+## License
+
+[MIT](LICENSE)
